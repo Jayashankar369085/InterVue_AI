@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { fetchJson, isTransientFailure } from "@/lib/http";
 import type { Interview, Report } from "@/types/interview";
 import { RecoveryCoach } from "@/components/recovery-coach";
+import { CompetencyRadar } from "@/components/competency-radar";
 
 const verdictStyles = (v: string) =>
   v === "Strong"
@@ -270,6 +271,7 @@ export default function ResultsPage() {
           </div>
 
           <SectionCard icon={<Target className="h-4.5 w-4.5" aria-hidden />} title="Performance breakdown" description="Scores per category, measured from your answers.">
+            <CompetencyRadar scores={report.competency_scores ?? []}/>
             <div className="space-y-4">
               {(report.category_scores ?? []).map((c, i) => (
                 <div key={c.name} className="animate-fade-up" style={{ animationDelay: `${i * 60}ms` }}>

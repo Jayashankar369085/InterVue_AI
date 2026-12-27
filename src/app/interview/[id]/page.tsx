@@ -1,4 +1,5 @@
 "use client";
+import { resumeStart } from "@/lib/studio";
 /* The existing streaming lifecycle uses mutually recursive callbacks and mutable
    audio refs. React Compiler diagnostics cannot model these imperative handles. */
 /* eslint-disable react-hooks/immutability, react-hooks/preserve-manual-memoization, react-hooks/refs, react-hooks/set-state-in-effect */
@@ -43,7 +44,7 @@ class PCMCapture extends AudioWorkletProcessor {
 registerProcessor("pcm-capture", PCMCapture);
 `;
 
-type Phase = "LOADING" | "READY" | "CONNECTING" | "LISTENING" | "THINKING" | "SPEAKING" | "ENDED" | "ERROR";
+type Phase = "LOADING" | "READY" | "CONNECTING" | "LISTENING" | "THINKING" | "SPEAKING" | "PAUSED" | "ENDED" | "ERROR";
 
 type Entry = { role: "ai" | "user"; text: string };
 
@@ -73,6 +74,8 @@ export default function InterviewPage() {
   const [candidateSpeaking, setCandidateSpeaking] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const sessionStartRef = useRef<number | null>(null);
+  const pausedAtRef = useRef<number | null>(null);
+  const resumeVoiceRef = useRef(false);
 
   // ---- refs (stable across renders, used inside websocket/audio callbacks) ----
   const wsRef = useRef<WebSocket | null>(null);
@@ -450,6 +453,7 @@ export default function InterviewPage() {
 
   const handleTurnMessage = useCallback(
     (msg: { transcript?: string; words?: { start: number; end: number }[]; end_of_turn?: boolean }) => {
+      if (phaseRef.current === "PAUSED") return;
       const text = String(msg.transcript ?? "").trim();
       if (!text) return;
 
@@ -536,6 +540,7 @@ export default function InterviewPage() {
         setVoiceStatus((s) => (s === "open" ? s : "failed"));
       };
       ws.onclose = () => {
+        if (wsRef.current && wsRef.current !== ws) return;
         setVoiceStatus("off");
         if (keepAliveRef.current) {
           clearInterval(keepAliveRef.current);
@@ -683,7 +688,8 @@ export default function InterviewPage() {
     } catch {
       /* already closed */
     }
-    setTimeout(() => wsRef.current?.close(), 120);
+    const socket = wsRef.current;
+    if (socket) setTimeout(() => socket.close(), 120);
     nodeRef.current?.disconnect();
     processorRef.current?.disconnect();
     sourceRef.current?.disconnect();
@@ -798,6 +804,38 @@ export default function InterviewPage() {
     });
   }, []);
 
+  const pauseInterview = useCallback(() => {
+    if (phaseRef.current !== "LISTENING" || submittingRef.current) return;
+    pausedAtRef.current = Date.now();
+    resumeVoiceRef.current = Boolean(streamRef.current || wsRef.current);
+    if (candidateSpeaking && livePartial) {
+      const prior = answerRef.current.text;
+      answerRef.current.text = !prior || livePartial.startsWith(prior) ? livePartial : `${prior} ${livePartial}`;
+    }
+    cancelPendingSubmit();
+    setPhaseBoth("PAUSED");
+    setCandidateSpeaking(false);
+    closeVoice();
+  }, [cancelPendingSubmit, closeVoice, setPhaseBoth, candidateSpeaking, livePartial]);
+
+  const resumeInterview = useCallback(async () => {
+    if (phaseRef.current !== "PAUSED") return;
+    if (pausedAtRef.current != null && sessionStartRef.current != null) {
+      sessionStartRef.current = resumeStart(sessionStartRef.current, pausedAtRef.current, Date.now());
+    }
+    pausedAtRef.current = null;
+    if (resumeVoiceRef.current) {
+      setPhaseBoth("CONNECTING");
+      reconnectRef.current.wanted = true;
+      const capture = await startAudioCapture();
+      if (capture) {
+        const connected = await connectVoice();
+        if (!connected) closeVoice();
+      } else reconnectRef.current.wanted = false;
+    }
+    setPhaseBoth("LISTENING");
+  }, [closeVoice, connectVoice, setPhaseBoth, startAudioCapture]);
+
   const sendTextAnswer = useCallback(() => {
     const text = textInput.trim();
     if (!text || submittingRef.current || endedRef.current) return;
@@ -838,7 +876,7 @@ export default function InterviewPage() {
   }, [closeVoice]);
 
   useEffect(() => {
-    if (!started || phase === "ENDED" || phase === "ERROR") return;
+    if (!started || phase === "PAUSED" || phase === "ENDED" || phase === "ERROR") return;
     const timer = setInterval(() => {
       if (sessionStartRef.current) setElapsed(Math.floor((Date.now() - sessionStartRef.current) / 1000));
     }, 1000);
@@ -904,6 +942,7 @@ export default function InterviewPage() {
     phase === "CONNECTING" ? "Connecting to voice…" :
     phase === "LISTENING" ? (candidateSpeaking || livePartial ? "Candidate speaking" : muted ? "Microphone muted" : "AI listening") :
     phase === "THINKING" ? "Processing response" :
+    phase === "PAUSED" ? "Interview paused" :
     phase === "SPEAKING" ? "Interviewer speaking" :
     phase === "ENDED" ? "Interview ended" :
     phase === "ERROR" ? "Something needs attention" :
@@ -1129,13 +1168,13 @@ export default function InterviewPage() {
                     placeholder="Type your answer here if voice isn't working…"
                     aria-label="Type your answer"
                     className="h-11 min-w-0 flex-1 rounded-xl border border-line bg-surface px-3 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/60 focus:border-brand/60 focus:shadow-glow-brand"
-                    disabled={busy || phase === "ENDED"}
+                    disabled={busy || phase === "ENDED" || phase === "PAUSED"}
                   />
                   <button
                     type="button"
                     aria-label="Send answer"
                     onClick={sendTextAnswer}
-                    disabled={busy || !textInput.trim() || phase === "ENDED"}
+                    disabled={busy || !textInput.trim() || phase === "ENDED" || phase === "PAUSED"}
                     className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-brand text-on-accent transition-all hover:brightness-110 active:scale-90 disabled:pointer-events-none disabled:opacity-40 outline-none focus-visible:ring-2 focus-visible:ring-brand"
                   >
                     <Send className="h-4 w-4" aria-hidden />
@@ -1144,13 +1183,18 @@ export default function InterviewPage() {
                 <button
                   type="button"
                   onClick={handleChallenge}
-                  disabled={busy || phase === "ENDED"}
+                  disabled={busy || phase === "ENDED" || phase === "PAUSED"}
                   className="flex w-full items-center justify-center gap-2 rounded-xl border border-line bg-surface-3 px-4 py-2.5 text-sm font-medium text-foreground transition-all hover:border-brand/40 hover:bg-brand-soft active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 >
                   <Zap className="h-4 w-4 text-brand" aria-hidden />
                   Challenge my answer
                 </button>
                 <div className="flex items-center justify-center gap-4 pt-1">
+                  <button type="button" className="secondary-action"
+                    disabled={phase !== "LISTENING" && phase !== "PAUSED"}
+                    onClick={phase === "PAUSED" ? resumeInterview : pauseInterview}>
+                    {phase === "PAUSED" ? "Resume" : "Pause"}
+                  </button>
                   <button
                     type="button"
                     title={muted ? "Unmute microphone" : "Mute microphone"}
