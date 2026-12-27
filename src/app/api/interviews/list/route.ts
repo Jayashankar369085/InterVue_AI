@@ -24,6 +24,6 @@ export async function GET() {
     });
   } catch (err) {
     console.error("[list] failed:", err);
-    return NextResponse.json({ interviews: [] });
+    return NextResponse.json({ error: "Interview history is temporarily unavailable." }, { status: 503 });
   }
 }

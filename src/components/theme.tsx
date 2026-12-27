@@ -28,7 +28,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         : window.matchMedia("(prefers-color-scheme: light)").matches
           ? "light"
           : "dark";
-    setTheme(initial);
+    const frame = requestAnimationFrame(() => setTheme(initial));
+    return () => cancelAnimationFrame(frame);
   }, []);
 
   useEffect(() => {

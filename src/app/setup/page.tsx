@@ -30,6 +30,16 @@ function SetupInner() {
   const [jdState, setJdState] = React.useState<UploadState>("empty");
   const [error, setError] = React.useState<string | null>(null);
   const [creating, setCreating] = React.useState(false);
+  const [step, setStep] = React.useState(0);
+  const steps = ["Target role", "Interview style", "Documents", "Review"];
+  function nextStep() {
+    if (step === 0 && !goal.trim()) {
+      setError("Tell us what you are preparing for first.");
+      return;
+    }
+    setError(null);
+    setStep(s => Math.min(3, s + 1));
+  }
   const fileCache = React.useRef<{ resume?: File; jd?: File }>({});
   const parsed = React.useRef<{
     resume?: {
@@ -157,9 +167,16 @@ function SetupInner() {
         >
           <h2 id="config-heading" className="text-lg font-semibold tracking-tight text-foreground">Configure your interview</h2>
           <p className="mt-1 text-sm text-muted-foreground">Any domain. Any role. The AI builds the plan.</p>
+          <ol className="setup-steps" aria-label="Setup steps">
+            {steps.map((label, i) => <li key={label} aria-current={i === step ? "step" : undefined}>
+              <button type="button" disabled={i > step || busy} onClick={() => { setStep(i); setError(null); }}>
+                <span>{i + 1}</span>{label}
+              </button>
+            </li>)}
+          </ol>
 
           {/* Conversational goal input */}
-          <div className="group mt-7">
+          <div className="group mt-7" hidden={step !== 0}>
             <label htmlFor="goal" className="mb-2.5 block text-sm font-medium text-foreground">
               What are you preparing for?
             </label>
@@ -186,7 +203,7 @@ function SetupInner() {
           </div>
 
           {/* Experience */}
-          <div className="mt-7">
+          <div className="mt-7" hidden={step !== 1}>
             <OptionPills<Experience>
               label="Experience level"
               name="experience"
@@ -203,7 +220,7 @@ function SetupInner() {
           </div>
 
           {/* Interview style */}
-          <div className="mt-7">
+          <div className="mt-7" hidden={step !== 1}>
             <OptionPills<Style>
               label="Interview style"
               name="style"
@@ -220,7 +237,7 @@ function SetupInner() {
           </div>
 
           {/* Length — segmented */}
-          <div className="mt-7">
+          <div className="mt-7" hidden={step !== 1}>
             <Segmented<Length>
               label="Length"
               name="length"
@@ -234,7 +251,7 @@ function SetupInner() {
           </div>
 
           {/* Uploads */}
-          <div className="mt-8 grid gap-3 sm:grid-cols-2">
+          <div className={cn("mt-8 gap-3 sm:grid-cols-2", step === 2 && "grid")} hidden={step !== 2}>
             <UploadCard
               title="Upload resume"
               hint="Drop your file here, or click to browse. Used to personalize questions."
@@ -256,6 +273,12 @@ function SetupInner() {
               onRemove={() => removeDoc("jd")}
             />
           </div>
+          {step === 3 && <div className="setup-review">
+            <h3>Session summary</h3>
+            <p>{goal}</p>
+            <p>{experience} · {style} · {LENGTH_QUESTIONS[length]} questions</p>
+            <p>Resume: {resume?.name ?? "Not attached"} · Job description: {jd?.name ?? "Not attached"}</p>
+          </div>}
 
           {/* Error */}
           {error && (
@@ -265,7 +288,10 @@ function SetupInner() {
           )}
 
           {/* CTA */}
-          <div className="mt-8">
+          {step < 3 ? <div className="setup-actions">
+            {step > 0 && <button type="button" className="secondary-action" onClick={() => setStep(s => s - 1)}>Back</button>}
+            <button type="button" className="primary-action" disabled={busy} onClick={nextStep}>Continue →</button>
+          </div> : <div className="mt-8">
             <button
               type="button"
               onClick={start}
@@ -294,7 +320,7 @@ function SetupInner() {
             <p className="mt-3 text-center text-xs text-muted-foreground">
               Voice-first · runs in your browser · nothing is shared
             </p>
-          </div>
+          </div>}
         </section>
       </main>
     </div>
