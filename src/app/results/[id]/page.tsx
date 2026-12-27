@@ -11,6 +11,7 @@ import {
 import { cn } from "@/lib/utils";
 import { fetchJson, isTransientFailure } from "@/lib/http";
 import type { Interview, Report } from "@/types/interview";
+import { RecoveryCoach } from "@/components/recovery-coach";
 
 const verdictStyles = (v: string) =>
   v === "Strong"
@@ -26,8 +27,8 @@ function useCountUp(target: number, duration = 900) {
   const [value, setValue] = useState(0);
   useEffect(() => {
     if (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      setValue(target);
-      return;
+      const frame = requestAnimationFrame(() => setValue(target));
+      return () => cancelAnimationFrame(frame);
     }
     let raf = 0;
     const t0 = performance.now();
@@ -112,6 +113,8 @@ export default function ResultsPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [startingPractice, setStartingPractice] = useState(false);
+  const [questions, setQuestions] = useState<Interview["qa"]>([]);
+  const [attempts, setAttempts] = useState<NonNullable<Interview["recovery_attempts"]>>([]);
 
   useEffect(() => {
     let cancelled = false;
@@ -132,6 +135,8 @@ export default function ResultsPage() {
         if (cancelled) return;
         if (r.ok && r.data) {
           setReport(r.data.report);
+          setQuestions(r.data.interview.qa);
+          setAttempts(r.data.interview.recovery_attempts ?? []);
           setMeta({
             role: r.data.interview.blueprint.role,
             domain: r.data.interview.blueprint.domain,
@@ -226,7 +231,7 @@ export default function ResultsPage() {
       <div aria-hidden className="pointer-events-none fixed inset-0 bg-aurora" />
       <SiteNav backHref="/history" />
 
-      <main className="relative mx-auto w-full max-w-4xl px-4 pb-28 pt-8 sm:px-6 sm:pt-12">
+      <main className="report-studio relative mx-auto w-full max-w-4xl px-4 pb-28 pt-8 sm:px-6 sm:pt-12">
         {/* Header */}
         <div className="mb-8 text-center animate-fade-up">
           <p className="text-xs font-semibold uppercase tracking-[0.2em] text-brand">Interview report</p>
@@ -235,6 +240,11 @@ export default function ResultsPage() {
             {meta?.domain} · {meta?.seniority} · {meta?.questions} answers evaluated
           </p>
         </div>
+
+        <nav className="report-nav" aria-label="Report sections">
+          <a href="#report-overview">Overview</a><a href="#question-review">Question review</a><a href="#recovery">Recovery Coach</a>
+        </nav>
+        <div id="report-overview" />
 
         {/* Score + summary */}
         <div className="grid gap-6 lg:grid-cols-[300px_1fr]">
@@ -324,7 +334,7 @@ export default function ResultsPage() {
 
         {/* Question review */}
         {report.question_review?.length > 0 && (
-          <div className="mt-6">
+          <div className="mt-6" id="question-review">
             <SectionCard icon={<Target className="h-4.5 w-4.5" aria-hidden />} title="Question-by-question review" description="Every question with the verdict your answers earned.">
               <div className="space-y-3">
                 {report.question_review.map((q, i) => (
@@ -348,6 +358,13 @@ export default function ResultsPage() {
             </SectionCard>
           </div>
         )}
+
+        {questions.length > 0 && <section id="recovery" className="studio-panel mt-6">
+          <div className="panel-heading"><div><h2>AI Interview Recovery Coach</h2><p>Revisit a question and compare your revised answer.</p></div></div>
+          <div className="session-list">{questions.filter(q => q.evaluation).map(q => <div key={q.id} className="coach-question">
+            <p>{q.question}</p><RecoveryCoach interviewId={id} qaId={q.id} previousAttempt={attempts.filter(a => a.qa_id === q.id).at(-1)}/>
+          </div>)}</div>
+        </section>}
 
         {/* Study + recommendations */}
         <div className="mt-6 grid gap-6 md:grid-cols-2">
