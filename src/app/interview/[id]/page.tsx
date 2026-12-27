@@ -1,4 +1,8 @@
 "use client";
+import { resumeStart } from "@/lib/studio";
+/* The existing streaming lifecycle uses mutually recursive callbacks and mutable
+   audio refs. React Compiler diagnostics cannot model these imperative handles. */
+/* eslint-disable react-hooks/immutability, react-hooks/preserve-manual-memoization, react-hooks/refs, react-hooks/set-state-in-effect */
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useParams, useRouter } from "next/navigation";
@@ -40,7 +44,7 @@ class PCMCapture extends AudioWorkletProcessor {
 registerProcessor("pcm-capture", PCMCapture);
 `;
 
-type Phase = "LOADING" | "READY" | "CONNECTING" | "LISTENING" | "THINKING" | "SPEAKING" | "ENDED" | "ERROR";
+type Phase = "LOADING" | "READY" | "CONNECTING" | "LISTENING" | "THINKING" | "SPEAKING" | "PAUSED" | "ENDED" | "ERROR";
 
 type Entry = { role: "ai" | "user"; text: string };
 
@@ -67,6 +71,11 @@ export default function InterviewPage() {
   const [started, setStarted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [candidateSpeaking, setCandidateSpeaking] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const sessionStartRef = useRef<number | null>(null);
+  const pausedAtRef = useRef<number | null>(null);
+  const resumeVoiceRef = useRef(false);
 
   // ---- refs (stable across renders, used inside websocket/audio callbacks) ----
   const wsRef = useRef<WebSocket | null>(null);
@@ -444,6 +453,7 @@ export default function InterviewPage() {
 
   const handleTurnMessage = useCallback(
     (msg: { transcript?: string; words?: { start: number; end: number }[]; end_of_turn?: boolean }) => {
+      if (phaseRef.current === "PAUSED") return;
       const text = String(msg.transcript ?? "").trim();
       if (!text) return;
 
@@ -452,6 +462,7 @@ export default function InterviewPage() {
       if (msg.end_of_turn && phaseRef.current === "SPEAKING" && !submittingRef.current) return;
 
       if (msg.end_of_turn) {
+        setCandidateSpeaking(false);
         // Echo guard after TTS finishes.
         if (Date.now() < echoGuardUntilRef.current) return;
         // Echo detection: transcript matching the AI's last spoken line.
@@ -512,6 +523,7 @@ export default function InterviewPage() {
           const msg = JSON.parse(event.data);
           if (msg.type === "Turn") handleTurnMessage(msg);
           else if (msg.type === "SpeechStarted") {
+            setCandidateSpeaking(true);
             if (phaseRef.current === "SPEAKING" && !submittingRef.current) {
               cancelInterviewerSpeech();
               setPhaseBoth("LISTENING");
@@ -528,6 +540,7 @@ export default function InterviewPage() {
         setVoiceStatus((s) => (s === "open" ? s : "failed"));
       };
       ws.onclose = () => {
+        if (wsRef.current && wsRef.current !== ws) return;
         setVoiceStatus("off");
         if (keepAliveRef.current) {
           clearInterval(keepAliveRef.current);
@@ -619,7 +632,7 @@ export default function InterviewPage() {
         const processor = ctx.createScriptProcessor(4096, 1, 1);
         const ratio = ctx.sampleRate / 16000;
         let pos = 0;
-        let carry = 0;
+        const carry = 0;
         processor.onaudioprocess = (e) => {
           if (mutedRef.current || phaseRef.current === "SPEAKING") return;
           const input = e.inputBuffer.getChannelData(0);
@@ -675,7 +688,8 @@ export default function InterviewPage() {
     } catch {
       /* already closed */
     }
-    setTimeout(() => wsRef.current?.close(), 120);
+    const socket = wsRef.current;
+    if (socket) setTimeout(() => socket.close(), 120);
     nodeRef.current?.disconnect();
     processorRef.current?.disconnect();
     sourceRef.current?.disconnect();
@@ -734,6 +748,8 @@ export default function InterviewPage() {
   const beginInterview = useCallback(async () => {
     const iv = interviewRef.current;
     if (!iv) return;
+    sessionStartRef.current = Date.now();
+    setElapsed(0);
     setStarted(true);
     reconnectRef.current.wanted = true;
 
@@ -788,6 +804,38 @@ export default function InterviewPage() {
     });
   }, []);
 
+  const pauseInterview = useCallback(() => {
+    if (phaseRef.current !== "LISTENING" || submittingRef.current) return;
+    pausedAtRef.current = Date.now();
+    resumeVoiceRef.current = Boolean(streamRef.current || wsRef.current);
+    if (candidateSpeaking && livePartial) {
+      const prior = answerRef.current.text;
+      answerRef.current.text = !prior || livePartial.startsWith(prior) ? livePartial : `${prior} ${livePartial}`;
+    }
+    cancelPendingSubmit();
+    setPhaseBoth("PAUSED");
+    setCandidateSpeaking(false);
+    closeVoice();
+  }, [cancelPendingSubmit, closeVoice, setPhaseBoth, candidateSpeaking, livePartial]);
+
+  const resumeInterview = useCallback(async () => {
+    if (phaseRef.current !== "PAUSED") return;
+    if (pausedAtRef.current != null && sessionStartRef.current != null) {
+      sessionStartRef.current = resumeStart(sessionStartRef.current, pausedAtRef.current, Date.now());
+    }
+    pausedAtRef.current = null;
+    if (resumeVoiceRef.current) {
+      setPhaseBoth("CONNECTING");
+      reconnectRef.current.wanted = true;
+      const capture = await startAudioCapture();
+      if (capture) {
+        const connected = await connectVoice();
+        if (!connected) closeVoice();
+      } else reconnectRef.current.wanted = false;
+    }
+    setPhaseBoth("LISTENING");
+  }, [closeVoice, connectVoice, setPhaseBoth, startAudioCapture]);
+
   const sendTextAnswer = useCallback(() => {
     const text = textInput.trim();
     if (!text || submittingRef.current || endedRef.current) return;
@@ -827,6 +875,14 @@ export default function InterviewPage() {
     return () => window.removeEventListener("pagehide", onUnload);
   }, [closeVoice]);
 
+  useEffect(() => {
+    if (!started || phase === "PAUSED" || phase === "ENDED" || phase === "ERROR") return;
+    const timer = setInterval(() => {
+      if (sessionStartRef.current) setElapsed(Math.floor((Date.now() - sessionStartRef.current) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [started, phase]);
+
   // Mic/playback level loop → drives the orb with real audio: mic RMS while
   // listening, the interviewer's actual speech amplitude while speaking.
   useEffect(() => {
@@ -835,23 +891,26 @@ export default function InterviewPage() {
       return;
     }
     let raf = 0;
-    const tick = () => {
+    let lastUpdate = 0;
+    let previous = 0;
+    let buffer: Uint8Array<ArrayBuffer> | null = null;
+    const tick = (now: number) => {
       const analyser = phase === "SPEAKING" ? analyserPlaybackRef.current : analyserRef.current;
-      if (analyser) {
-        const buf = new Uint8Array(analyser.frequencyBinCount);
+      if (now - lastUpdate >= 50 && analyser) {
+        lastUpdate = now;
+        if (!buffer || buffer.length !== analyser.frequencyBinCount) buffer = new Uint8Array(analyser.frequencyBinCount);
+        const buf = buffer;
         analyser.getByteTimeDomainData(buf);
         let sum = 0;
         for (let i = 0; i < buf.length; i++) {
           const v = (buf[i] - 128) / 128;
           sum += v * v;
         }
-        setMicLevel(Math.min(1, Math.sqrt(sum / buf.length) * 4));
-      } else if (phase === "SPEAKING") {
-        // No playback analyser (browser-TTS fallback): synthesize a natural
-        // speech-like envelope so the speaking orb still feels alive.
-        const t = performance.now() / 1000;
-        const envelope = 0.35 + 0.3 * Math.sin(t * 5.3) * Math.sin(t * 2.1) + 0.15 * Math.sin(t * 9.7);
-        setMicLevel(Math.max(0.08, Math.min(1, envelope)));
+        const next = Math.min(1, Math.sqrt(sum / buf.length) * 4);
+        if (Math.abs(next - previous) > 0.015) { previous = next; setMicLevel(next); }
+      } else if (!analyser && previous !== 0) {
+        previous = 0;
+        setMicLevel(0);
       }
       raf = requestAnimationFrame(tick);
     };
@@ -881,15 +940,16 @@ export default function InterviewPage() {
 
   const statusLabel =
     phase === "CONNECTING" ? "Connecting to voice…" :
-    phase === "LISTENING" ? (livePartial ? "You're speaking…" : muted ? "Microphone muted" : "Listening") :
-    phase === "THINKING" ? "Analyzing your answer" :
+    phase === "LISTENING" ? (candidateSpeaking || livePartial ? "Candidate speaking" : muted ? "Microphone muted" : "AI listening") :
+    phase === "THINKING" ? "Processing response" :
+    phase === "PAUSED" ? "Interview paused" :
     phase === "SPEAKING" ? "Interviewer speaking" :
     phase === "ENDED" ? "Interview ended" :
     phase === "ERROR" ? "Something needs attention" :
     phase === "LOADING" ? "Loading interview…" : "Ready when you are";
 
   return (
-    <div className="flex min-h-dvh flex-col bg-surface">
+    <div className="interview-studio flex min-h-dvh flex-col bg-surface">
       {/* Top progress hairline — advances only as substantive questions are asked */}
       <div className="fixed inset-x-0 top-0 z-50 h-[3px] bg-transparent" aria-hidden>
         <div
@@ -909,6 +969,7 @@ export default function InterviewPage() {
           </div>
 
           <div className="ml-auto flex items-center gap-2 sm:gap-3">
+            {started && <span className="studio-timer" aria-label="Elapsed session time">{String(Math.floor(elapsed / 60)).padStart(2, "0")}:{String(elapsed % 60).padStart(2, "0")}</span>}
             {isWarmup ? (
               <span className="rounded-full border border-line bg-surface-2 px-3 py-1 text-xs font-medium text-muted-foreground">
                 Warm-up
@@ -1107,13 +1168,13 @@ export default function InterviewPage() {
                     placeholder="Type your answer here if voice isn't working…"
                     aria-label="Type your answer"
                     className="h-11 min-w-0 flex-1 rounded-xl border border-line bg-surface px-3 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/60 focus:border-brand/60 focus:shadow-glow-brand"
-                    disabled={busy || phase === "ENDED"}
+                    disabled={busy || phase === "ENDED" || phase === "PAUSED"}
                   />
                   <button
                     type="button"
                     aria-label="Send answer"
                     onClick={sendTextAnswer}
-                    disabled={busy || !textInput.trim() || phase === "ENDED"}
+                    disabled={busy || !textInput.trim() || phase === "ENDED" || phase === "PAUSED"}
                     className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-brand text-on-accent transition-all hover:brightness-110 active:scale-90 disabled:pointer-events-none disabled:opacity-40 outline-none focus-visible:ring-2 focus-visible:ring-brand"
                   >
                     <Send className="h-4 w-4" aria-hidden />
@@ -1122,13 +1183,18 @@ export default function InterviewPage() {
                 <button
                   type="button"
                   onClick={handleChallenge}
-                  disabled={busy || phase === "ENDED"}
+                  disabled={busy || phase === "ENDED" || phase === "PAUSED"}
                   className="flex w-full items-center justify-center gap-2 rounded-xl border border-line bg-surface-3 px-4 py-2.5 text-sm font-medium text-foreground transition-all hover:border-brand/40 hover:bg-brand-soft active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 >
                   <Zap className="h-4 w-4 text-brand" aria-hidden />
                   Challenge my answer
                 </button>
                 <div className="flex items-center justify-center gap-4 pt-1">
+                  <button type="button" className="secondary-action"
+                    disabled={phase !== "LISTENING" && phase !== "PAUSED"}
+                    onClick={phase === "PAUSED" ? resumeInterview : pauseInterview}>
+                    {phase === "PAUSED" ? "Resume" : "Pause"}
+                  </button>
                   <button
                     type="button"
                     title={muted ? "Unmute microphone" : "Mute microphone"}

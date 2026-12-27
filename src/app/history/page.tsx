@@ -27,13 +27,17 @@ const statusBadge = (s: string) =>
 
 export default function HistoryPage() {
   const [rows, setRows] = useState<Row[] | null>(null);
+  const [error, setError] = useState(false);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     (async () => {
       const res = await fetchJson<{ interviews?: Row[] }>("/api/interviews/list");
+      if (!res.ok) { setError(true); return; }
+      setError(false);
       setRows(res.data?.interviews ?? []);
     })();
-  }, []);
+  }, [retry]);
 
   return (
     <div className="relative min-h-dvh">
@@ -55,7 +59,7 @@ export default function HistoryPage() {
           </Link>
         </div>
 
-        {rows === null ? (
+        {error ? <div role="alert" className="studio-panel">History is temporarily unavailable. <button className="secondary-action" onClick={() => setRetry(n => n + 1)}>Retry</button></div> : rows === null ? (
           <div className="flex justify-center py-24">
             <Loader2 className="h-7 w-7 animate-spin text-brand" aria-hidden />
           </div>

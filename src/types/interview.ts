@@ -159,6 +159,15 @@ export type CandidateContext = {
 };
 
 export type Interview = {
+  recovery_attempts?: {
+    qa_id: string;
+    answer: string;
+    score: number;
+    previous_score: number;
+    feedback: string;
+    created_at: string;
+    verdict: NonNullable<Evaluation["verdict"]>;
+  }[];
   id: string;
   created_at: string;
   updated_at: string;

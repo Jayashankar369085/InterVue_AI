@@ -39,23 +39,9 @@ function barLength(i: number, level: number, phase: OrbPhase): number {
 }
 
 export function VoiceOrb({ phase, level = 0 }: { phase: OrbPhase; level?: number }) {
-  const [smooth, setSmooth] = React.useState(0);
-  const smoothRef = React.useRef(0);
+  const smooth = Math.min(1, Math.max(0, level));
 
-  // Ease toward the raw level so bars glide instead of jittering.
-  React.useEffect(() => {
-    let raf = 0;
-    const tick = () => {
-      const target = Math.min(1, Math.max(0, level));
-      smoothRef.current += (target - smoothRef.current) * 0.22;
-      setSmooth(smoothRef.current);
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [level]);
-
-  const showWave = phase === "listening" || phase === "speaking" || phase === "idle";
+  const showWave = (phase === "listening" || phase === "speaking") && smooth > 0.015;
 
   return (
     <div
@@ -143,7 +129,7 @@ export function VoiceOrb({ phase, level = 0 }: { phase: OrbPhase; level?: number
               const y1 = r2(C + Math.sin(angle) * BAR_INNER);
               const x2 = r2(C + Math.cos(angle) * (BAR_INNER + len));
               const y2 = r2(C + Math.sin(angle) * (BAR_INNER + len));
-              return <line key={i} x1={x1} y1={y1} x2={x2} y2={y2} opacity={phase === "idle" ? 0.3 : 0.55 + smooth * 0.4} />;
+              return <line key={i} x1={x1} y1={y1} x2={x2} y2={y2} opacity={0.55 + smooth * 0.4} />;
             })}
           </g>
         )}
